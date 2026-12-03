@@ -1,5 +1,5 @@
 <?php
-     header('Access-Control-Allow-Headers: Authorization');
+     header('Access-Control-Allow-Headers: ' . ($corsAllowedHeaders ?? 'Authorization'));
      header('Access-Control-Allow-Credentials: true');
 
      $origin = isset($_SERVER['HTTP_ORIGIN'])

@@ -147,6 +147,7 @@ export type Texts = {
   "login.screen.title": string;
   "login.screen.description": ReactNode;
   "login.discord.label": string;
+  "login.google.label": string;
   "logout.label": string;
   "new-version.title": (version: Version) => string;
   "privacy-policies.title": string;

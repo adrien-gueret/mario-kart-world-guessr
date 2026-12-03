@@ -397,6 +397,7 @@ const en: Texts = {
     </>
   ),
   "login.discord.label": "Log in with Discord",
+  "login.google.label": "Sign in with Google",
   "logout.label": "Log out",
   "new-version.title": (version: Version) => `New version: ${version}`,
   "privacy-policies.title": "Privacy Policy",

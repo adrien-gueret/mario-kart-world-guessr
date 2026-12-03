@@ -37,6 +37,7 @@ export default async function fetchApi(
   path: `/${string}`,
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = "GET",
   body?: FormData,
+  requestHeaders?: Record<string, string>,
 ): Promise<Response> {
   if (import.meta.env.VITE_USE_MOCKS === "true") {
     return resolveMock(path, method, body);
@@ -89,6 +90,10 @@ export default async function fetchApi(
       storeKey("currentUser", null);
       window.location.href = "./logout-warning";
     }
+  }
+
+  for (const [name, value] of Object.entries(requestHeaders ?? {})) {
+    headers.set(name, value);
   }
 
   const response = await fetch(`${ROOT_URL}${path}`, {

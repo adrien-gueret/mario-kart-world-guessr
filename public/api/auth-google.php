@@ -2,125 +2,82 @@
 
 require_once __DIR__ . '/___environment.php';
 
+$corsAllowedHeaders = 'Authorization, X-Requested-With';
 require_once __DIR__ . '/___middleware.php';
-
 require_once __DIR__ . '/___create_jwt.php';
 
 allowMethod('POST');
 
-function base64url_decode($data) {
-    $remainder = strlen($data) % 4;
-    if ($remainder) {
-        $addlen = 4 - $remainder;
-        $data .= str_repeat('=', $addlen);
-    }
-    $data = strtr($data, '-_', '+/');
-    return base64_decode($data);
+function failGoogleLogin(int $status, string $message): void {
+    http_response_code($status);
+    die(json_encode(['error' => true, 'message' => $message]));
 }
 
-
-function encodeLength($length) {
-    if ($length <= 0x7F) return chr($length);
-    $temp = ltrim(pack('N', $length), "\x00");
-    return chr(0x80 | strlen($temp)) . $temp;
+$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+$expectedOrigin = $isDev ? 'https://localhost:5173' : 'https://www.mariouniversalis.fr';
+if ($origin !== $expectedOrigin || ($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') !== 'XMLHttpRequest') {
+    failGoogleLogin(403, 'Invalid Google login request');
 }
 
-function jwkToPem($n, $e) {
-    $modulus = "\x00" . base64url_decode($n);
-    $exponent = base64url_decode($e);
-
-    $components = [
-        'modulus' => $modulus,
-        'publicExponent' => $exponent,
-    ];
-
-    $modulus = pack('Ca*a*', 2, encodeLength(strlen($components['modulus'])), $components['modulus']);
-    $publicExponent = pack('Ca*a*', 2, encodeLength(strlen($components['publicExponent'])), $components['publicExponent']);
-    $rsaPublicKey = pack('Ca*a*a*', 48, encodeLength(strlen($modulus . $publicExponent)), $modulus, $publicExponent);
-
-    $rsaOID = pack('H*', '300d06092a864886f70d0101010500');
-    $publicKey = pack('Ca*a*', 3, encodeLength(strlen($rsaPublicKey) + 1), "\0" . $rsaPublicKey);
-    $der = pack('Ca*a*a*', 48, encodeLength(strlen($rsaOID . $publicKey)), $rsaOID, $publicKey);
-
-    return "-----BEGIN PUBLIC KEY-----\r\n" .
-        chunk_split(base64_encode($der), 64) .
-        "-----END PUBLIC KEY-----";
+$code = $_POST['code'] ?? null;
+if (!is_string($code) || $code === '' || strlen($code) > 4096) {
+    failGoogleLogin(400, 'Missing or invalid Google authorization code');
 }
 
-
-if (!isset($_POST['token'])) {
-    http_response_code(400);
-    die('{"error":true,"message":"Missing token"}');
-}
-$token = $_POST['token'];
-
-$jwtParts = explode('.', $token);
-
-if (count($jwtParts) !== 3) {
-    http_response_code(400);
-    die('{"error":true,"message":"Invalid token"}');
+$clientId = getenv('GOOGLE_CLIENT_ID');
+$clientSecret = getenv('GOOGLE_CLIENT_SECRET');
+if (!$clientId || !$clientSecret) {
+    error_log('Google OAuth client ID or secret is missing');
+    failGoogleLogin(500, 'Google login is not configured');
 }
 
-list($headerb64, $payloadb64, $signatureb64) = $jwtParts;
+$ch = curl_init('https://oauth2.googleapis.com/token');
+curl_setopt_array($ch, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_CONNECTTIMEOUT => 3,
+    CURLOPT_TIMEOUT => 8,
+    CURLOPT_POSTFIELDS => http_build_query([
+        'grant_type' => 'authorization_code',
+        'code' => $code,
+        'client_id' => $clientId,
+        'client_secret' => $clientSecret,
+        'redirect_uri' => $expectedOrigin,
+    ]),
+]);
 
-$header = json_decode(base64url_decode($headerb64), true);
-$payload = json_decode(base64url_decode($payloadb64), true);
+$response = curl_exec($ch);
+$status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+$curlCode = curl_errno($ch);
+curl_close($ch);
 
-if (!$header || !$payload) {
-    http_response_code(400);
-    die('{"error":true,"message":"Unreadable token"}');
+$tokenResponse = $response === false ? null : json_decode($response, true);
+if (($tokenResponse['error'] ?? null) === 'invalid_grant' && $status === 400) {
+    failGoogleLogin(401, 'Invalid or expired Google authorization code');
+}
+if ($status !== 200 || $response === false || !empty($tokenResponse['error'])) {
+    error_log('Google OAuth token exchange failed: HTTP ' . $status . ', cURL ' . $curlCode);
+    failGoogleLogin(502, 'Google authorization code exchange failed');
 }
 
-$jwks = json_decode(file_get_contents('https://www.googleapis.com/oauth2/v3/certs'), true);
-if (!$jwks || !isset($jwks['keys'])) {
-    http_response_code(500);
-    die('{"error":true,"message":"Cannot connect to Google JWKS"}');
+$idToken = $tokenResponse['id_token'] ?? null;
+$parts = is_string($idToken) ? explode('.', $idToken) : [];
+if (count($parts) !== 3) {
+    failGoogleLogin(502, 'Missing or invalid Google ID token');
+}
+$claims = base64_decode(strtr($parts[1], '-_', '+/'), true);
+$payload = $claims === false ? null : json_decode($claims, true);
+if (!is_array($payload) ||
+    !in_array($payload['iss'] ?? null, ['https://accounts.google.com', 'accounts.google.com'], true) ||
+    ($payload['aud'] ?? null) !== $clientId ||
+    (array_key_exists('azp', $payload) && $payload['azp'] !== $clientId) ||
+    !is_int($payload['exp'] ?? null) || $payload['exp'] <= time() ||
+    !is_int($payload['iat'] ?? null) || $payload['iat'] > time() + 60 ||
+    !is_string($payload['sub'] ?? null) || $payload['sub'] === '') {
+    failGoogleLogin(401, 'Invalid Google ID token claims');
 }
 
-$key = null;
-foreach ($jwks['keys'] as $jwk) {
-    if ($jwk['kid'] === $header['kid']) {
-        $key = $jwk;
-        break;
-    }
-}
-if (!$key) {
-    http_response_code(401);
-    die('{"error":true,"message":"Unkwown Google key"}');
-}
-
-$pem = jwkToPem($key['n'], $key['e']);
-
-$dataToVerify = $headerb64 . '.' . $payloadb64;
-$signature = base64url_decode($signatureb64);
-
-$ok = openssl_verify($dataToVerify, $signature, $pem, OPENSSL_ALGO_SHA256);
-if ($ok !== 1) {
-    http_response_code(401);
-    die('{"error":true,"message":"Invalid Google signature"}');
-}
-
-$CLIENT_ID = getenv('GOOGLE_CLIENT_ID');
-
-if (!isset($payload['aud']) || $payload['aud'] !== $CLIENT_ID) {
-    http_response_code(401);
-    die('{"error":true,"message":"Invalid Google audience"}');
-}
-
-if (!isset($payload['iss']) ||
-    ($payload['iss'] !== 'https://accounts.google.com' && $payload['iss'] !== 'accounts.google.com')) {
-    http_response_code(401);
-    die('{"error":true,"message":"Invalid Google issuer"}');
-}
-
-if (!isset($payload['exp']) || $payload['exp'] < time()) {
-    http_response_code(401);
-    die('{"error":true,"message":"Expired token"}');
-}
-
-if (empty($payload['sub']) || empty($payload['email']) || empty($payload['name'])) {
-    http_response_code(400);
-    die('{"error":true,"message":"Missing user infos"}');
+if (!is_string($payload['email'] ?? null) || $payload['email'] === '') {
+    failGoogleLogin(400, 'Missing Google email');
 }
 
 $stmt = $pdo->prepare("SELECT id, username, email, mario_character as marioCharacter, locale, distance_unit as distanceUnit, with_safe_area as withSafeArea FROM `mario-kart-world-users` WHERE id_google = ?");
@@ -130,7 +87,7 @@ $user = $stmt->fetch(PDO::FETCH_ASSOC);
 $hasBeenFoundFromGoogle = (bool) $user;
 
 if (!$user) {
-    $stmt = $pdo->prepare("SELECT id, username, email, mario_character as marioCharacter, locale, distance_unit as distanceUnit, with_safe_area as withSafeArea FROM `mario-kart-world-users` WHERE email = ?");
+    $stmt = $pdo->prepare("SELECT id, id_google, username, email, mario_character as marioCharacter, locale, distance_unit as distanceUnit, with_safe_area as withSafeArea FROM `mario-kart-world-users` WHERE email = ?");
     $stmt->execute([$payload['email']]);
     $user = $stmt->fetch(PDO::FETCH_ASSOC);
 }
@@ -141,29 +98,35 @@ if (!$isNewUser && !$hasBeenFoundFromGoogle) {
     $updateUserStmt = $pdo->prepare(
         "UPDATE `mario-kart-world-users`
         SET id_google = :idGoogle
-        WHERE id = :userId");
+        WHERE id = :userId AND (id_google IS NULL OR id_google = '')");
     $updateUserStmt->bindParam(':idGoogle', $payload['sub'], PDO::PARAM_STR);
     $updateUserStmt->bindParam(':userId', $user['id'], PDO::PARAM_INT);
     $updateUserStmt->execute();
+    if ($updateUserStmt->rowCount() !== 1) {
+        failGoogleLogin(409, 'Google account link changed, please try again');
+    }
 }
 
 $userId = 0;
-$userGoogleId = $payload['sub'];
 $email = $payload['email'];
-$name = $payload['name'];
+$name = $payload['name'] ?? '';
 $marioCharacter = null;
-$locale = $currentUser['locale'];
+$locale = $currentUser['locale'] ?? (($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '') === 'fr' ? 'fr' : 'en');
 $distanceUnit = $locale === 'fr' ? 'km' : 'miles';
 $withSafeArea = 0;
 
 if ($isNewUser) {
+    if (!is_string($name) || trim($name) === '' || ($payload['email_verified'] ?? null) !== true) {
+        failGoogleLogin(400, 'Missing Google profile name or verified email');
+    }
+
     try {
         $stmt = $pdo->prepare(
             "INSERT INTO `mario-kart-world-users` (id_google, username, email, locale, distance_unit)
             VALUES (:idGoogle, :username, :email, :locale, :distanceUnit)");
 
         $stmt->bindParam(':idGoogle', $payload['sub'], PDO::PARAM_STR);
-        $stmt->bindParam(':username', $payload['name'], PDO::PARAM_STR);
+        $stmt->bindParam(':username', $name, PDO::PARAM_STR);
         $stmt->bindParam(':email', $payload['email'], PDO::PARAM_STR);
         $stmt->bindParam(':locale', $locale, PDO::PARAM_STR);
         $stmt->bindParam(':distanceUnit', $distanceUnit, PDO::PARAM_STR);
@@ -172,11 +135,8 @@ if ($isNewUser) {
         
         $userId = $pdo->lastInsertId();
     } catch (PDOException $e) {
-        http_response_code(500);
-        echo json_encode([
-            "error" => true,
-            "message" => "Database error: " . $e->getMessage()
-        ]);
+        error_log('Google sign-up failed: ' . $e->getCode());
+        failGoogleLogin(500, 'Cannot create Google account');
     }
 } else {
     $userId = $user['id'];

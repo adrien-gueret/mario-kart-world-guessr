@@ -1,0 +1,31 @@
+.google-login-button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid #dadce0;
+  border-radius: 20px;
+  background-color: #fff;
+  color: #3c4043;
+  font: 500 14px Roboto, Arial, sans-serif;
+  letter-spacing: 0.25px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.google-login-button:hover:not(:disabled),
+.google-login-button:focus-visible {
+  background-color: #f7faff;
+  border-color: #d2e3fc;
+}
+
+.google-login-button:disabled {
+  cursor: default;
+}
+
+.google-login-button svg {
+  flex: none;
+}

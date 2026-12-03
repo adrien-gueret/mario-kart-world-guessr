@@ -408,6 +408,7 @@ const fr: Texts = {
     </>
   ),
   "login.discord.label": "Se connecter avec Discord",
+  "login.google.label": "Se connecter avec Google",
   "logout.label": "Se déconnecter",
   "new-version.title": (version: Version) => `Nouvelle version : ${version}`,
   "privacy-policies.title": "Règles de Confidentialité",
